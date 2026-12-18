@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ServiceManagement
 
 struct DisplayInfo: Identifiable, Hashable {
     let id: String
@@ -126,7 +127,13 @@ final class MonitorVM: ObservableObject {
                 } else {
                     name = rest
                 }
-                found.append(DisplayInfo(id: trimmed, name: name.isEmpty ? trimmed : name))
+
+                // Filter out built-in display: "Unknown Display", empty, "(null)", or UUID starting with "37D8832A-"
+                let lowerName = name.lowercased()
+                let isBuiltIn = lowerName == "unknown display" || lowerName == "(null)" || name.isEmpty || trimmed.contains("37D8832A-")
+                if !isBuiltIn {
+                    found.append(DisplayInfo(id: trimmed, name: name.isEmpty ? trimmed : name))
+                }
             } else {
                 found.append(DisplayInfo(id: trimmed, name: trimmed))
             }
@@ -170,7 +177,7 @@ final class MonitorVM: ObservableObject {
             if let val = Double(results.3), !results.3.isEmpty { self.green = val }
             if let val = Double(results.4), !results.4.isEmpty { self.blue = val }
             if let val = Double(results.5), !results.5.isEmpty { self.volume = val }
-            self.status = "Synced with LG"
+            self.status = "Synced"
         }
     }
 
@@ -237,6 +244,30 @@ final class MonitorVM: ObservableObject {
             }
         }
     }
+
+    // MARK: - Launch at Login
+
+    var isLaunchAtLoginEnabled: Bool {
+        if #available(macOS 13.0, *) {
+            return SMAppService.mainApp.status == .enabled
+        }
+        return false
+    }
+
+    func toggleLaunchAtLogin() {
+        guard #available(macOS 13.0, *) else { return }
+        do {
+            if isLaunchAtLoginEnabled {
+                try SMAppService.mainApp.unregister()
+                status = "Launch at Login: Off"
+            } else {
+                try SMAppService.mainApp.register()
+                status = "Launch at Login: On"
+            }
+        } catch {
+            status = "Launch at Login error: \(error.localizedDescription)"
+        }
+    }
 }
 
 // MARK: - Views
@@ -269,10 +300,15 @@ struct SliderRow: View {
 struct ContentView: View {
     @StateObject private var vm = MonitorVM()
 
+    private var selectedDisplay: DisplayInfo? {
+        guard let id = vm.selectedDisplayId else { return nil }
+        return vm.displays.first { $0.id == id }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("LG UltraGear")
+                Text(selectedDisplay?.name ?? "No Display")
                     .font(.headline)
                 Spacer()
                 Button("Sync") { Task { await vm.refresh() } }
@@ -344,6 +380,13 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer()
+                Toggle("Launch at Login", isOn: Binding(
+                    get: { vm.isLaunchAtLoginEnabled },
+                    set: { _ in vm.toggleLaunchAtLogin() }
+                ))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .help(vm.isLaunchAtLoginEnabled ? "Disable launch at login" : "Enable launch at login")
                 Button("Quit") { NSApplication.shared.terminate(nil) }
                     .buttonStyle(.borderless)
                     .font(.caption2)
@@ -360,7 +403,7 @@ struct MonitorBarApp: App {
         NSApplication.shared.setActivationPolicy(.accessory)
     }
     var body: some Scene {
-        MenuBarExtra("LG", systemImage: "display") {
+        MenuBarExtra("DisplayBar", systemImage: "display") {
             ContentView()
         }
         .menuBarExtraStyle(.window)
