@@ -1,6 +1,11 @@
 import SwiftUI
 import AppKit
 
+struct DisplayInfo: Identifiable, Hashable {
+    let id: String
+    let name: String
+}
+
 final class MonitorVM: ObservableObject {
     @Published var luminance: Double = 60
     @Published var contrast: Double = 70
@@ -11,91 +16,208 @@ final class MonitorVM: ObservableObject {
     @Published var volume: Double = 50
     @Published var status: String = "Ready"
 
+    @Published var displays: [DisplayInfo] = []
+    @Published var selectedDisplayId: String? = nil
+
     private let m1ddc = "/opt/homebrew/bin/m1ddc"
-    private var timers: [String: Timer] = [:]
+    private var timers: [String: Task<Void, Never>] = [:]
 
     init() {
-        refresh()
-    }
-
-    @discardableResult
-    func run(_ launchPath: String, _ args: [String]) -> String {
-        let task = Process()
-        let pipe = Pipe()
-        task.executableURL = URL(fileURLWithPath: launchPath)
-        task.arguments = args
-        task.standardOutput = pipe
-        task.standardError = pipe
-        do {
-            try task.run()
-            task.waitUntilExit()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        } catch {
-            return error.localizedDescription
+        loadSettings()
+        Task {
+            await detectDisplays()
+            await refresh()
         }
     }
 
-    func refresh() {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let l = Double(self.run(self.m1ddc, ["get", "luminance"])) ?? self.luminance
-            let c = Double(self.run(self.m1ddc, ["get", "contrast"])) ?? self.contrast
-            let r = Double(self.run(self.m1ddc, ["get", "red"])) ?? self.red
-            let g = Double(self.run(self.m1ddc, ["get", "green"])) ?? self.green
-            let b = Double(self.run(self.m1ddc, ["get", "blue"])) ?? self.blue
-            let v = Double(self.run(self.m1ddc, ["get", "volume"])) ?? self.volume
-            DispatchQueue.main.async {
-                self.luminance = l
-                self.contrast = c
-                self.red = r
-                self.green = g
-                self.blue = b
-                self.volume = v
-                self.status = "Synced with LG"
-            }
-        }
-    }
+    // MARK: - DDC execution (async + retry)
 
-    func setDebounced(_ control: String, value: Double) {
-        let intVal = Int(value.rounded())
-        timers[control]?.invalidate()
-        timers[control] = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: false) { _ in
+    private func runAsync(_ args: [String]) async -> String {
+        let m1ddc = self.m1ddc
+        return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                _ = self.run(self.m1ddc, ["set", control, "\(intVal)"])
-                DispatchQueue.main.async {
-                    self.status = "Set \(control) → \(intVal)"
+                let task = Process()
+                let pipe = Pipe()
+                task.executableURL = URL(fileURLWithPath: m1ddc)
+                task.arguments = args
+                task.standardOutput = pipe
+                task.standardError = pipe
+                do {
+                    try task.run()
+                    task.waitUntilExit()
+                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                    let result = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    continuation.resume(returning: result)
+                } catch {
+                    continuation.resume(returning: error.localizedDescription)
                 }
             }
         }
     }
 
+    func runM1ddc(_ args: [String], maxRetries: Int = 2) async -> String {
+        var lastResult = ""
+        for attempt in 1...maxRetries {
+            let result = await runAsync(args)
+            let trimmed = result.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty,
+               !trimmed.lowercased().contains("failure"),
+               !trimmed.lowercased().contains("no valid"),
+               !trimmed.lowercased().contains("unsupported"),
+               !trimmed.lowercased().contains("invalid command") {
+                return trimmed
+            }
+            lastResult = trimmed
+            if attempt < maxRetries {
+                try? await Task.sleep(nanoseconds: UInt64(attempt) * 250_000_000) // 250ms, 500ms
+            }
+        }
+        return lastResult
+    }
+
+    // MARK: - Settings persistence
+
+    func loadSettings() {
+        let defaults = UserDefaults.standard
+        defaults.register(defaults: [
+            "luminance": 60.0,
+            "contrast": 70.0,
+            "temperature": 6500.0,
+            "red": 50.0,
+            "green": 50.0,
+            "blue": 50.0,
+            "volume": 50.0,
+        ])
+        luminance = defaults.double(forKey: "luminance")
+        contrast = defaults.double(forKey: "contrast")
+        temperature = defaults.double(forKey: "temperature")
+        red = defaults.double(forKey: "red")
+        green = defaults.double(forKey: "green")
+        blue = defaults.double(forKey: "blue")
+        volume = defaults.double(forKey: "volume")
+    }
+
+    func saveSettings() {
+        let defaults = UserDefaults.standard
+        defaults.set(luminance, forKey: "luminance")
+        defaults.set(contrast, forKey: "contrast")
+        defaults.set(temperature, forKey: "temperature")
+        defaults.set(red, forKey: "red")
+        defaults.set(green, forKey: "green")
+        defaults.set(blue, forKey: "blue")
+        defaults.set(volume, forKey: "volume")
+    }
+
+    // MARK: - Display detection
+
+    func detectDisplays() async {
+        let output = await runAsync(["display", "list"])
+        var found: [DisplayInfo] = []
+        for line in output.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.starts(with: "[") else { continue }
+            // Parse "[1] LG ULTRAGEAR (UUID)"
+            if let bracketEnd = trimmed.firstIndex(of: "]") {
+                let afterBracket = trimmed.index(after: bracketEnd)
+                let rest = String(trimmed[afterBracket...]).trimmingCharacters(in: .whitespaces)
+                let name: String
+                if let parenStart = rest.firstIndex(of: "(") {
+                    name = String(rest[..<parenStart]).trimmingCharacters(in: .whitespaces)
+                } else {
+                    name = rest
+                }
+                found.append(DisplayInfo(id: trimmed, name: name.isEmpty ? trimmed : name))
+            } else {
+                found.append(DisplayInfo(id: trimmed, name: trimmed))
+            }
+        }
+        let finalFound = found
+        await MainActor.run {
+            self.displays = finalFound
+            if self.selectedDisplayId == nil, let first = finalFound.first {
+                self.selectedDisplayId = first.id
+            }
+        }
+    }
+
+    func displayArgs() -> [String] {
+        guard let id = selectedDisplayId else { return [] }
+        let scanner = Scanner(string: id)
+        var num: Int = 0
+        if scanner.scanInt(&num) {
+            return ["display", "\(num)"]
+        }
+        return []
+    }
+
+    // MARK: - Controls
+
+    func refresh() async {
+        let dArgs = displayArgs()
+        async let l = runM1ddc(dArgs + ["get", "luminance"])
+        async let c = runM1ddc(dArgs + ["get", "contrast"])
+        async let r = runM1ddc(dArgs + ["get", "red"])
+        async let g = runM1ddc(dArgs + ["get", "green"])
+        async let b = runM1ddc(dArgs + ["get", "blue"])
+        async let v = runM1ddc(dArgs + ["get", "volume"])
+
+        let results = await (l, c, r, g, b, v)
+
+        await MainActor.run {
+            if let val = Double(results.0), !results.0.isEmpty { self.luminance = val }
+            if let val = Double(results.1), !results.1.isEmpty { self.contrast = val }
+            if let val = Double(results.2), !results.2.isEmpty { self.red = val }
+            if let val = Double(results.3), !results.3.isEmpty { self.green = val }
+            if let val = Double(results.4), !results.4.isEmpty { self.blue = val }
+            if let val = Double(results.5), !results.5.isEmpty { self.volume = val }
+            self.status = "Synced with LG"
+        }
+    }
+
+    func setDebounced(_ control: String, value: Double) {
+        let intVal = Int(value.rounded())
+        timers[control]?.cancel()
+        timers[control] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 120_000_000) // 120ms debounce
+            guard Task.isCancelled == false, let self = self else { return }
+            let dArgs = self.displayArgs()
+            _ = await self.runM1ddc(dArgs + ["set", control, "\(intVal)"])
+            await MainActor.run {
+                self.status = "Set \(control) → \(intVal)"
+                self.saveSettings()
+            }
+        }
+    }
+
     func setRaw(_ control: String, _ value: String) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            _ = self.run(self.m1ddc, ["set", control, value])
-            DispatchQueue.main.async {
+        Task { [weak self] in
+            guard let self = self else { return }
+            let dArgs = self.displayArgs()
+            _ = await self.runM1ddc(dArgs + ["set", control, value])
+            await MainActor.run {
                 self.status = "Set \(control) → \(value)"
             }
         }
     }
 
     func setTemperature(_ kelvin: Double) {
-        // Normalize: 1.0 at 6500K (daylight), 0.0 at 2700K (warm night)
         let t = max(0, min(1, (kelvin - 2700.0) / (6500.0 - 2700.0)))
-        // Aggressive curve mapped to LG RGB gain (0-50 baseline)
-        let r = 50.0 + ((1.0 - t) * 10.0)     // 50 -> 60 as it gets warmer
-        let g = 34.0 + (t * 16.0)             // 50 -> 34 as it gets warmer
-        let b = 12.0 + (t * 38.0)             // 50 -> 12 as it gets warmer
+        let r = 50.0 + ((1.0 - t) * 10.0)
+        let g = 34.0 + (t * 16.0)
+        let b = 12.0 + (t * 38.0)
 
         red = r; green = g; blue = b
-        timers["temp"]?.invalidate()
-        timers["temp"] = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: false) { _ in
-            DispatchQueue.global(qos: .userInitiated).async {
-                _ = self.run(self.m1ddc, ["set", "red", "\(Int(r))"])
-                _ = self.run(self.m1ddc, ["set", "green", "\(Int(g))"])
-                _ = self.run(self.m1ddc, ["set", "blue", "\(Int(b))"])
-                DispatchQueue.main.async {
-                    self.status = "Temp → \(Int(kelvin))K"
-                }
+        timers["temp"]?.cancel()
+        timers["temp"] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard Task.isCancelled == false, let self = self else { return }
+            let dArgs = self.displayArgs()
+            async let _ = self.runM1ddc(dArgs + ["set", "red", "\(Int(r))"])
+            async let _ = self.runM1ddc(dArgs + ["set", "green", "\(Int(g))"])
+            async let _ = self.runM1ddc(dArgs + ["set", "blue", "\(Int(b))"])
+            await MainActor.run {
+                self.status = "Temp → \(Int(kelvin))K"
+                self.saveSettings()
             }
         }
     }
@@ -103,16 +225,21 @@ final class MonitorVM: ObservableObject {
     func applyPreset(name: String, l: Double, c: Double, temp: Double) {
         luminance = l; contrast = c; temperature = temp
         status = "Applying \(name)..."
-        DispatchQueue.global(qos: .userInitiated).async {
-            _ = self.run(self.m1ddc, ["set", "luminance", "\(Int(l))"])
-            _ = self.run(self.m1ddc, ["set", "contrast", "\(Int(c))"])
-            DispatchQueue.main.async {
-                self.setTemperature(temp)
+        Task { [weak self] in
+            guard let self = self else { return }
+            let dArgs = self.displayArgs()
+            async let _ = self.runM1ddc(dArgs + ["set", "luminance", "\(Int(l))"])
+            async let _ = self.runM1ddc(dArgs + ["set", "contrast", "\(Int(c))"])
+            self.setTemperature(temp)
+            await MainActor.run {
                 self.status = "Preset: \(name)"
+                self.saveSettings()
             }
         }
     }
 }
+
+// MARK: - Views
 
 struct SliderRow: View {
     let label: String
@@ -148,9 +275,27 @@ struct ContentView: View {
                 Text("LG UltraGear")
                     .font(.headline)
                 Spacer()
-                Button("Sync") { vm.refresh() }
+                Button("Sync") { Task { await vm.refresh() } }
                     .buttonStyle(.borderless)
                     .font(.caption)
+            }
+
+            if vm.displays.count > 1 {
+                Picker("Display", selection: Binding(
+                    get: { vm.selectedDisplayId ?? "" },
+                    set: { newValue in
+                        if let d = vm.displays.first(where: { $0.id == newValue }) {
+                            vm.selectedDisplayId = d.id
+                        }
+                    }
+                )) {
+                    ForEach(vm.displays) { display in
+                        Text(display.name).tag(display.id)
+                    }
+                }
+                .pickerStyle(.menu)
+                .frame(maxWidth: 140)
+                .font(.caption)
             }
 
             Divider()
@@ -205,7 +350,7 @@ struct ContentView: View {
             }
         }
         .padding(14)
-        .frame(width: 315)
+        .frame(width: 330)
     }
 }
 
